@@ -2,6 +2,7 @@
 # Load a tmuxp session file into Rex.
 #   rexp            list session files
 #   rexp NAME       open NAME.yml, .yaml or .json, or reuse the session if it exists; prints its ID
+#   rexp PATH       the same for a file, or for the .tmuxp.yaml, .yml or .json in a directory
 #   rexp -d NAME    the same, without switching to it
 #   rexp -n NAME    print the request without running anything
 require 'json'
@@ -14,7 +15,8 @@ DIR = [
   ENV['TMUXP_CONFIGDIR'],
   File.join(ENV['XDG_CONFIG_HOME'] || File.expand_path('~/.config'), 'tmuxp'),
   File.expand_path('~/.tmuxp')
-].compact.find { |dir| File.directory?(dir) } || abort('no tmuxp directory: create ~/.tmuxp')
+].compact.find { |dir| File.directory?(dir) }
+EXTENSIONS = %w[yaml yml json].freeze # tmuxp's order
 # The Rex server runs this without Homebrew on its PATH
 ENV['PATH'] += ':/opt/homebrew/bin:/usr/local/bin'
 
@@ -31,6 +33,17 @@ end
 
 def home(path)
   path.sub(%r{\A~(?=/|\z)}, Dir.home)
+end
+
+# A bare name is in the tmuxp directory, anything else is a path
+def find_file(name)
+  files = []
+  files += EXTENSIONS.map { |ext| "#{DIR}/#{name}.#{ext}" } if DIR && name != '.' && !name.include?('/')
+  if name =~ %r{[./]}
+    path = File.expand_path(home(name))
+    files += [path] + EXTENSIONS.map { |ext| "#{path}/.tmuxp.#{ext}" }
+  end
+  files.find { |file| File.file?(file) } || abort("no such session file: #{name}")
 end
 
 def directory(path, base)
@@ -81,12 +94,13 @@ dry_run = ARGV.delete('-n')
 detached = ARGV.delete('-d')
 name = ARGV[0]
 if name.nil?
+  DIR || abort('no tmuxp directory: create ~/.tmuxp')
   puts Dir["#{DIR}/*.{yml,yaml,json}"].map { |file| File.basename(file, '.*') }.uniq.sort
   exit
 end
 
-file = %w[yml yaml json].map { |ext| "#{DIR}/#{name}.#{ext}" }.find { |path| File.exist?(path) }
-file || abort("no such session file: #{DIR}/#{name}.yml")
+file = find_file(name)
+base = File.dirname(file)
 config = YAML.safe_load(File.read(file), permitted_classes: [Symbol], aliases: true)
 %w[session_name windows].each { |key| config.is_a?(Hash) && config[key] || abort("#{file} has no #{key}") }
 label = expand(config['session_name'], strict: true)
@@ -98,11 +112,11 @@ if existing
 else
   if config['before_script'] && !dry_run
     script = Shellwords.split(config['before_script']).map { |word| expand(word, strict: true) }
-    script[0] = File.expand_path(script[0], DIR) if script[0].start_with?('.')
+    script[0] = File.expand_path(script[0], base) if script[0].start_with?('.')
     system(*script, out: :err) || abort("before_script failed: #{script.join(' ')}")
   end
 
-  root = config['start_directory'] ? directory(config['start_directory'], DIR) : Dir.pwd
+  root = config['start_directory'] ? directory(config['start_directory'], base) : Dir.pwd
   windows = config['windows'].map do |window|
     cwd = directory(window['start_directory'], root)
     before = typed(config['shell_command_before']) + typed(window['shell_command_before'])

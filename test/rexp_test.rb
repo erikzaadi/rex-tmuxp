@@ -99,6 +99,48 @@ class RexpTest < Minitest::Test
     assert_equal 'app-web', JSON.parse(out)['label']
   end
 
+  def test_json
+    json = JSON.pretty_generate('session_name' => 'j', 'windows' => [{ 'panes' => ['vim'] }]).gsub('  ', "\t")
+    File.write("#{@dir}/config.json", json)
+    out, err, = rexp('-n', 'config')
+    assert_includes out, '"initial_input": "vim\n"', err
+  end
+
+  def test_paths
+    session = ->(name) { "session_name: #{name}\nstart_directory: ./\nbefore_script: ./hook\nwindows:\n- panes: [ls]\n" }
+    File.write("#{@dir}/sub/.tmuxp.yaml", session.('project'))
+    File.write("#{@dir}/sub/dev.json", JSON.dump('session_name' => 'dev', 'windows' => [{ 'panes' => ['ls'] }]))
+    File.write("#{@dir}/sub/hook", "#!/bin/sh\ntouch '#{@dir}/hooked'\n")
+    File.chmod(0o755, "#{@dir}/sub/hook")
+    no_config = { 'TMUXP_CONFIGDIR' => nil, 'XDG_CONFIG_HOME' => "#{@dir}/none", 'HOME' => @dir }
+    Dir.chdir("#{@dir}/sub") do
+      { '.' => 'project', './' => 'project', '../sub' => 'project', "#{@dir}/sub" => 'project', '~/sub' => 'project',
+        './dev.json' => 'dev', 'dev.json' => 'dev' }.each do |path, label|
+        out, err, status = rexp('-n', path, env: no_config)
+        assert status.success?, "#{path}: #{err}"
+        request = JSON.parse(out)
+        assert_equal label, request['label'], path
+        assert_equal "#{@dir}/sub", request['initial_windows'][0]['layout']['block']['options']['cwd'], path
+      end
+    end
+    _, err, status = rexp('-d', "#{@dir}/sub")
+    assert status.success?, err
+    assert File.exist?("#{@dir}/hooked")
+  end
+
+  def test_names_come_from_the_tmuxp_directory
+    windows = "windows:\n- panes: [ls]\n"
+    File.write("#{@dir}/sub.yml", "session_name: named\n#{windows}")
+    File.write("#{@dir}/my.app.yml", "session_name: dotted\n#{windows}")
+    File.write("#{@dir}/sub/.tmuxp.yaml", "session_name: project\n#{windows}")
+    Dir.chdir(@dir) do
+      assert_equal 'named', JSON.parse(rexp('-n', 'sub')[0])['label']
+      assert_equal 'dotted', JSON.parse(rexp('-n', 'my.app')[0])['label']
+      File.delete("#{@dir}/sub.yml")
+      assert_equal "no such session file: sub\n", rexp('-n', 'sub')[1]
+    end
+  end
+
   def test_lists_every_format
     %w[b.yaml a.yml c.json notes.txt].each { |name| File.write("#{@dir}/#{name}", '') }
     assert_equal %w[a b c], rexp[0].split

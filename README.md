@@ -77,6 +77,8 @@ Link `bin/rexp` from the checkout into a directory on your `PATH`.
 ```sh
 rexp            # list session files
 rexp NAME       # open one and switch to it
+rexp .          # open the .tmuxp.yaml, .yml or .json in this directory
+rexp PATH       # the same for another directory, or open a file such as ./dev.json
 rexp -d NAME    # open it without switching
 rexp -n NAME    # print the request without running anything
 ```
@@ -87,7 +89,7 @@ Switching from the command line needs Remote Control turned on in Rex's settings
 
 No tricks in the table. The table is the contract.
 
-The common subset of tmuxp's format, in `.yml`, `.yaml` or `.json`. Files come from the first of `$TMUXP_CONFIGDIR`, `$XDG_CONFIG_HOME/tmuxp` (`~/.config/tmuxp`) and `~/.tmuxp` that exists.
+The common subset of tmuxp's format, in `.yml`, `.yaml` or `.json`. Files come from the first of `$TMUXP_CONFIGDIR`, `$XDG_CONFIG_HOME/tmuxp` (`~/.config/tmuxp`) and `~/.tmuxp` that exists, or from a path given to `rexp`. Relative directories in a file start from the file's own directory.
 
 | Key | Support |
 | --- | --- |

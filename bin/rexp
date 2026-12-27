@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+# Load a tmuxp session file into Rex.
+#   rexp            list session files
+#   rexp NAME       open NAME.yml, .yaml or .json, or reuse the session if it exists; prints its ID
+#   rexp -d NAME    the same, without switching to it
+#   rexp -n NAME    print the request without running anything
+require 'json'
+require 'open3'
+require 'shellwords'
+require 'yaml'
+
+# The same places tmuxp looks, in its order
+DIR = [
+  ENV['TMUXP_CONFIGDIR'],
+  File.join(ENV['XDG_CONFIG_HOME'] || File.expand_path('~/.config'), 'tmuxp'),
+  File.expand_path('~/.tmuxp')
+].compact.find { |dir| File.directory?(dir) } || abort('no tmuxp directory: create ~/.tmuxp')
+# The Rex server runs this without Homebrew on its PATH
+ENV['PATH'] += ':/opt/homebrew/bin:/usr/local/bin'
+
+# Unset variables are left for the pane's shell, unless the value is needed here (strict)
+def expand(text, strict: false)
+  text = text.inspect if text.is_a?(Symbol) # YAML reads ":e" as a symbol
+  text.to_s.gsub(/\$(?:\{(\w+)\}|(\w+))/) do |match|
+    name = $1 || $2
+    value = ENV[name].to_s
+    abort "#{name} is not set" if strict && value.empty?
+    value.empty? ? match : value
+  end
+end
+
+def home(path)
+  path.sub(%r{\A~(?=/|\z)}, Dir.home)
+end
+
+def directory(path, base)
+  dir = File.expand_path(home(expand(path || '.', strict: true)), base)
+  File.directory?(dir) ? dir : abort("no such directory: #{dir}")
+end
+
+def focused?(item)
+  item.is_a?(Hash) && item['focus'].to_s == 'true'
+end
+
+# A pane or shell_command_before: nil, a string, a list, or a hash with shell_command
+def typed(commands)
+  commands = commands['shell_command'] if commands.is_a?(Hash)
+  commands = [commands] unless commands.is_a?(Array)
+  return '' if [['blank'], ['pane']].include?(commands) # tmuxp's names for an empty pane
+  commands.compact.map do |command|
+    command = { 'cmd' => command } unless command.is_a?(Hash)
+    expand(command['cmd']) + (command['enter'] == false ? '' : "\n")
+  end.join
+end
+
+def split(direction, before, after, ratio = 0.5)
+  { split: { direction: direction, before: before, after: after, ratio: ratio } }
+end
+
+def even(direction, panes)
+  return panes[0] if panes.size == 1
+  split(direction, panes[0], even(direction, panes.drop(1)), 1.0 / panes.size)
+end
+
+def arrange(layout, panes)
+  return panes[0] if panes.size == 1
+  case layout
+  when 'even-horizontal' then even('horizontal', panes)
+  when 'main-horizontal' then split('vertical', panes[0], even('horizontal', panes.drop(1)))
+  when 'main-vertical' then split('horizontal', panes[0], even('vertical', panes.drop(1)))
+  else even('vertical', panes) # shortcut: "tiled" is stacked too, add a grid when a session uses it
+  end
+end
+
+def rex(method, args = {})
+  out, status = Open3.capture2('rex', 'api', 'call', method, '-', stdin_data: JSON.dump(args))
+  status.success? ? JSON.parse(out) : exit(1)
+end
+
+dry_run = ARGV.delete('-n')
+detached = ARGV.delete('-d')
+name = ARGV[0]
+if name.nil?
+  puts Dir["#{DIR}/*.{yml,yaml,json}"].map { |file| File.basename(file, '.*') }.uniq.sort
+  exit
+end
+
+file = %w[yml yaml json].map { |ext| "#{DIR}/#{name}.#{ext}" }.find { |path| File.exist?(path) }
+file || abort("no such session file: #{DIR}/#{name}.yml")
+config = YAML.safe_load(File.read(file), permitted_classes: [Symbol], aliases: true)
+%w[session_name windows].each { |key| config.is_a?(Hash) && config[key] || abort("#{file} has no #{key}") }
+label = expand(config['session_name'], strict: true)
+env = (config['environment'] || {}).map { |key, value| [key, home(expand(value, strict: true))] }.to_h
+
+existing = dry_run ? nil : rex('session.list')['sessions'].to_a.find { |s| s['label'] == label }
+if existing
+  id = existing['session_id']
+else
+  if config['before_script'] && !dry_run
+    script = Shellwords.split(config['before_script']).map { |word| expand(word, strict: true) }
+    script[0] = File.expand_path(script[0], DIR) if script[0].start_with?('.')
+    system(*script, out: :err) || abort("before_script failed: #{script.join(' ')}")
+  end
+
+  root = config['start_directory'] ? directory(config['start_directory'], DIR) : Dir.pwd
+  windows = config['windows'].map do |window|
+    cwd = directory(window['start_directory'], root)
+    before = typed(config['shell_command_before']) + typed(window['shell_command_before'])
+    panes = (window['panes'] || [nil]).map do |pane|
+      own = pane.is_a?(Hash) ? pane : {}
+      input = before + typed(own['shell_command_before']) + typed(pane)
+      options = { cwd: directory(own['start_directory'], cwd), env: env, initial_input: input }
+      { block: { flavor: 'com.superlogical.terminal.shell', options: options } }
+    end
+    { window_label: expand(window['window_name']), layout: arrange(window['layout'], panes) }
+  end
+
+  request = { label: label, initial_windows: windows }
+  if dry_run
+    puts JSON.pretty_generate(request)
+    exit
+  end
+  created = rex('session.create', request)
+  id = created['session_id']
+  config['windows'].zip(created['initial_windows']) do |window, made|
+    pane = (window['panes'] || []).index { |item| focused?(item) }
+    rex('session.focus_block', session_id: id, block_id: made['block_ids'][pane]) if pane
+  end
+  # Rex activates the last window, tmuxp the first unless one has focus
+  active = config['windows'].index { |window| focused?(window) } || 0
+  rex('session.focus_window', session_id: id, window_id: created['initial_windows'][active]['window_id'])
+end
+
+puts id
+exit if detached
+# Only works with Remote Control on in Rex's settings
+switched = system('rex', 'do', 'session.select', "session_id=#{id}", out: File::NULL, err: File::NULL)
+warn "#{label} is ready: alt+a s to switch. To switch automatically, turn on Remote Control in Rex's Settings > General" unless switched

@@ -108,8 +108,7 @@ The common subset of tmuxp's format, in `.yml`, `.yaml` or `.json`. Files come f
 Both run against a fake Rex, so no real dogs are involved.
 
 ```sh
-ruby test/rexp_test.rb
-luajit test/plugin_test.lua
+make test
 ```
 
 ## License
